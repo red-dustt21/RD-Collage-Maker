@@ -92,9 +92,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+
+          # Find sdkmanager without assuming a particular runner layout.
+          SDKMANAGER="$(command -v sdkmanager 2>/dev/null || true)"
           if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager was not found under $ANDROID_HOME/cmdline-tools."
-            exit 1
-          fi
 
