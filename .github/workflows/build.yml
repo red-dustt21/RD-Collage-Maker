@@ -1,6 +1,3 @@
-
-    
-  
 name: RD Collage Maker - Build APK and Publish Release
 
 on:
@@ -86,25 +83,21 @@ jobs:
           cp -a "$PROJECT_ROOT/." "$GITHUB_WORKSPACE/project/"
 
           # Fail early with a clear message if the selected archive lacks Android resources.
-          THEME_FILE="$GITHUB_WORKSPACE/project/app/src/main/res/values/themes.xml"
-          STYLES_FILE="$GITHUB_WORKSPACE/project/app/src/main/res/values/styles.xml"
-          if [ ! -f "$THEME_FILE" ] && [ ! -f "$STYLES_FILE" ]; then
+          test -f "$GITHUB_WORKSPACE/project/app/src/main/res/values/themes.xml" || test -f "$GITHUB_WORKSPACE/project/app/src/main/res/values/styles.xml" || {
             echo "ERROR: App theme resource is missing from the selected source ZIP."
             find "$GITHUB_WORKSPACE/project/app/src/main/res" -maxdepth 3 -type f 2>/dev/null || true
             exit 1
-          fi
-
-          if [ ! -f "$GITHUB_WORKSPACE/project/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" ]; then
+          }
+          test -f "$GITHUB_WORKSPACE/project/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" || {
             echo "ERROR: Launcher icon resource is missing from the selected source ZIP."
             find "$GITHUB_WORKSPACE/project/app/src/main/res" -maxdepth 3 -type f 2>/dev/null || true
             exit 1
-          fi
-
-          if [ ! -f "$GITHUB_WORKSPACE/project/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml" ]; then
+          }
+          test -f "$GITHUB_WORKSPACE/project/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml" || {
             echo "ERROR: Round launcher icon resource is missing from the selected source ZIP."
             find "$GITHUB_WORKSPACE/project/app/src/main/res" -maxdepth 3 -type f 2>/dev/null || true
             exit 1
-          fi
+          }
           echo "Verified Android theme and launcher icon resources."
           echo "PROJECT_ROOT=$GITHUB_WORKSPACE/project" >> "$GITHUB_ENV"
           echo "APP_DIR=$GITHUB_WORKSPACE/project/app" >> "$GITHUB_ENV"
@@ -161,3 +154,101 @@ jobs:
         run: |
           set -euo pipefail
 
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: Android sdkmanager was not found."
+            find "$ANDROID_HOME" -maxdepth 5 -type f -name sdkmanager -print || true
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-35"
+          "$SDKMANAGER" --install "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Restore persistent release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is missing."
+            exit 1
+          fi
+
+          mkdir -p "$APP_DIR"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$APP_DIR/release-keystore.jks"
+          test -s "$APP_DIR/release-keystore.jks"
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$RELEASE_STORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+            echo "ERROR: One or more Android signing secrets are missing."
+            exit 1
+          fi
+
+          cd "$PROJECT_ROOT"
+          export RELEASE_STORE_FILE="release-keystore.jks"
+          gradle --no-daemon clean assembleRelease
+
+          APK_PATH="$(find "$APP_DIR/build/outputs/apk/release" -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: Signed release APK was not generated."
+            exit 1
+          fi
+
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/RD-Collage-Maker-${VERSION_NAME}.apk"
+          rm -f "$APP_DIR/release-keystore.jks"
+
+      - name: Verify APK package and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$GITHUB_WORKSPACE/RD-Collage-Maker-${VERSION_NAME}.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+
+          test -s "$APK"
+          "$APKSIGNER" verify --verbose "$APK"
+          "$AAPT" dump badging "$APK" | grep -m 1 "package: name='com.reddust.collagemaker'"
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RD-Collage-Maker-${{ env.VERSION_NAME }}
+          path: RD-Collage-Maker-${{ env.VERSION_NAME }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: RD Collage Maker v${{ env.VERSION_NAME }}
+          body: |
+            ## RD Collage Maker v${{ env.VERSION_NAME }}
+
+            Android release APK built automatically by GitHub Actions.
+
+            - Package: `com.reddust.collagemaker`
+            - APK: signed release build
+          files: |
+            RD-Collage-Maker-${{ env.VERSION_NAME }}.apk
+            RD-Collage-Maker-Source.zip
+          generate_release_notes: true
+          overwrite_files: true
