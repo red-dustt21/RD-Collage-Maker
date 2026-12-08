@@ -9,16 +9,23 @@ on:
     branches:
       - main
       - master
+    paths-ignore:
+      - '**.md'
+      - '.github/workflows/**'
 
 permissions:
   contents: write
+
+concurrency:
+  group: rd-collage-maker-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
     env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: ${{ runner.tool_cache }}/android-sdk
+      ANDROID_SDK_ROOT: ${{ runner.tool_cache }}/android-sdk
 
     steps:
       - name: Checkout repository
@@ -39,50 +46,46 @@ jobs:
           temp_root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "rd-collage-source"
           temp_root.mkdir(parents=True, exist_ok=True)
 
-          def settings_files(root):
-              return list(root.rglob("settings.gradle.kts")) + list(root.rglob("settings.gradle"))
+          def find_projects(root):
+              found = []
+              for pattern in ("settings.gradle.kts", "settings.gradle"):
+                  found.extend(p for p in root.rglob(pattern) if ".git" not in p.parts)
+              return sorted(found, key=lambda p: (len(p.parts), str(p)))
 
-          projects = [p for p in settings_files(workspace) if ".git" not in p.parts]
-          source_zip = None
+          projects = find_projects(workspace)
+          archives = sorted(
+              (p for p in workspace.rglob("RD-Collage-Maker*.zip") if ".git" not in p.parts),
+              key=lambda p: p.name
+          )
+          source_zip = archives[-1] if archives else None
 
-          if projects:
-              project_settings = projects[0]
-              archives = sorted(
-                  (p for p in workspace.rglob("RD-Collage-Maker*.zip") if ".git" not in p.parts),
-                  key=lambda p: p.name
-              )
-              source_zip = archives[-1] if archives else None
-          else:
-              archives = sorted(
-                  (p for p in workspace.rglob("RD-Collage-Maker*.zip") if ".git" not in p.parts),
-                  key=lambda p: p.name
-              )
-              if not archives:
+          if not projects:
+              if source_zip is None:
                   raise SystemExit("No Android project or RD-Collage-Maker source ZIP found in repository.")
-              source_zip = archives[-1]
               with zipfile.ZipFile(source_zip) as archive:
                   archive.extractall(temp_root)
-              projects = settings_files(temp_root)
-              if not projects:
-                  raise SystemExit("The source ZIP does not contain settings.gradle or settings.gradle.kts.")
-              project_settings = projects[0]
+              projects = find_projects(temp_root)
 
-          project_dir = project_settings.parent.resolve()
-          module_gradle = project_dir / "app" / "build.gradle.kts"
-          if not module_gradle.exists():
-              module_gradle = project_dir / "app" / "build.gradle"
-          if not module_gradle.exists():
-              raise SystemExit(f"Android app module Gradle file not found under {project_dir}")
+          if not projects:
+              raise SystemExit("No settings.gradle or settings.gradle.kts found in the repository or source ZIP.")
+
+          project_dir = projects[0].parent.resolve()
+          app_gradle = project_dir / "app" / "build.gradle.kts"
+          if not app_gradle.exists():
+              app_gradle = project_dir / "app" / "build.gradle"
+          if not app_gradle.exists():
+              raise SystemExit(f"App module Gradle file not found under {project_dir}")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(f"PROJECT_DIR={project_dir}\n")
               env.write(f"SOURCE_ZIP={source_zip.resolve() if source_zip else ''}\n")
 
           print(f"Android project: {project_dir}")
-          print(f"Source archive: {source_zip if source_zip else 'none (project already extracted)'}")
+          print(f"Source archive: {source_zip if source_zip else 'project already extracted'}")
           PY
 
       - name: Read app version
+        id: app-version
         shell: bash
         run: |
           set -euo pipefail
@@ -92,9 +95,6 @@ jobs:
           import re
 
           project = pathlib.Path(os.environ["PROJECT_DIR"])
-          gradle_file = project / "app" / "build.gradle.kts"
-          if not gradle_file.exists():
-              gradle_file = project / "app" / "build.gradle"
-          content = gradle_file.read_text(encoding="utf-8")
-          match = re.search(r'versionName\s*=\s*"([^"]+)"', content)
+          candidates = [project / "app" / "build.gradle.kts", project / "app" / "build.gradle"]
+          gradle_file = next((p for p in candidates if p.exists()), None)
 
