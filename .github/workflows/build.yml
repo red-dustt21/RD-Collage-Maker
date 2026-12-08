@@ -1,6 +1,3 @@
-
-    
-  
 name: RD Collage Maker - Build APK and Publish Release
 
 on:
@@ -91,9 +88,129 @@ jobs:
             APP_GRADLE="$APP_DIR/build.gradle"
           fi
 
-          VERSION_NAME="$(grep -Eo 'versionName[[:space:]]*=[[:space:]]*"[^"]+"|versionName[[:space:]]+"[^"]+"' "$APP_GRADLE" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [ -z "$VERSION_NAME" ]; then
-            echo "ERROR: Could not read versionName from $APP_GRADLE"
+          if [ ! -f "$APP_GRADLE" ]; then
+            echo "ERROR: App Gradle file not found: $APP_GRADLE"
             exit 1
           fi
 
+          VERSION_NAME="$(python3 - "$APP_GRADLE" <<'PY'
+          import re
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as source:
+              content = source.read()
+
+          match = re.search(r'versionName\s*(?:=)?\s*["\\']([^"\\']+)["\\']', content)
+          if not match:
+              print("ERROR: versionName declaration was not found.", file=sys.stderr)
+              print("Gradle file inspected: " + path, file=sys.stderr)
+              sys.exit(2)
+
+          print(match.group(1))
+          PY
+          )"
+
+          if [ -z "$VERSION_NAME" ]; then
+            echo "ERROR: versionName is empty."
+            exit 1
+          fi
+
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "Building RD Collage Maker version $VERSION_NAME"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Restore persistent release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is missing."
+            exit 1
+          fi
+
+          mkdir -p "$APP_DIR"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$APP_DIR/release-keystore.jks"
+          test -s "$APP_DIR/release-keystore.jks"
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$RELEASE_STORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+            echo "ERROR: One or more Android signing secrets are missing."
+            exit 1
+          fi
+
+          cd "$PROJECT_ROOT"
+          export RELEASE_STORE_FILE="release-keystore.jks"
+          gradle --no-daemon clean assembleRelease
+
+          APK_PATH="$(find "$APP_DIR/build/outputs/apk/release" -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: Signed release APK was not generated."
+            exit 1
+          fi
+
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/RD-Collage-Maker-${VERSION_NAME}.apk"
+          rm -f "$APP_DIR/release-keystore.jks"
+
+      - name: Verify APK package and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$GITHUB_WORKSPACE/RD-Collage-Maker-${VERSION_NAME}.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+
+          test -s "$APK"
+          "$APKSIGNER" verify --verbose "$APK"
+          "$AAPT" dump badging "$APK" | grep -m 1 "package: name='com.reddust.collagemaker'"
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RD-Collage-Maker-${{ env.VERSION_NAME }}
+          path: RD-Collage-Maker-${{ env.VERSION_NAME }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: RD Collage Maker v${{ env.VERSION_NAME }}
+          body: |
+            ## RD Collage Maker v${{ env.VERSION_NAME }}
+
+            Android release APK built automatically by GitHub Actions.
+
+            - Package: `com.reddust.collagemaker`
+            - APK: signed release build
+          files: |
+            RD-Collage-Maker-${{ env.VERSION_NAME }}.apk
+            RD-Collage-Maker-Source.zip
+          generate_release_notes: true
+          overwrite_files: true
