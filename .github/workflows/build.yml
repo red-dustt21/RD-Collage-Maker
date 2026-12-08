@@ -101,7 +101,7 @@ jobs:
           with open(path, "r", encoding="utf-8") as source:
               content = source.read()
 
-          match = re.search(r'versionName\s*(?:=)?\s*["\\']([^"\\']+)["\\']', content)
+          match = re.search(r'versionName\s*(?:=)?\s*"([^"]+)"', content)
           if not match:
               print("ERROR: versionName declaration was not found.", file=sys.stderr)
               print("Gradle file inspected: " + path, file=sys.stderr)
