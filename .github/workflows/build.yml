@@ -1,7 +1,7 @@
 
     
   
-name: Build RD Collage Maker (Signed APK)
+name: Build and Release RD Collage Maker
 
 on:
   workflow_dispatch:
@@ -9,10 +9,10 @@ on:
     branches: [ main, master ]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build:
+  build-and-release:
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -21,9 +21,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # The source may either be committed as an extracted Android project,
-      # or uploaded to the repository as RD-Collage-Maker*.zip.
+      # Accept either an extracted Android project or a source ZIP in the repo.
       - name: Locate or extract Android project
         shell: bash
         run: |
@@ -35,22 +36,23 @@ jobs:
             SOURCE_ZIP="$(find . -type f -iname 'RD-Collage-Maker*.zip' -not -path './.git/*' -print | sort -V | tail -n 1)"
             if [ -z "$SOURCE_ZIP" ]; then
               echo "ERROR: No Android project or RD-Collage-Maker source ZIP was found."
-              echo "Upload the source ZIP (for example RD-Collage-Maker.V1.0.01-Keystore-Ready.zip) to the repository, or commit the extracted project folder."
-              echo "Repository files currently present:"
-              find . -maxdepth 3 -type f -not -path './.git/*' -print | sort | head -100
+              find . -maxdepth 4 -type f -not -path './.git/*' -print | sort | head -150
               exit 1
             fi
-
-            echo "Found source archive: $SOURCE_ZIP"
+            echo "Using source archive: $SOURCE_ZIP"
             mkdir -p "$RUNNER_TEMP/rd-collage-source"
             unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/rd-collage-source"
             PROJECT_FILE="$(find "$RUNNER_TEMP/rd-collage-source" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
+            echo "SOURCE_ZIP=$GITHUB_WORKSPACE/$SOURCE_ZIP" >> "$GITHUB_ENV"
+          else
+            SOURCE_ZIP="$(find . -type f -iname 'RD-Collage-Maker*.zip' -not -path './.git/*' -print | sort -V | tail -n 1 || true)"
+            if [ -n "$SOURCE_ZIP" ]; then
+              echo "SOURCE_ZIP=$GITHUB_WORKSPACE/$SOURCE_ZIP" >> "$GITHUB_ENV"
+            fi
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: The source archive does not contain settings.gradle or settings.gradle.kts."
-            echo "Archive contents:"
-            find "$RUNNER_TEMP/rd-collage-source" -maxdepth 5 -type f -print | sort | head -150 || true
+            echo "ERROR: Could not find settings.gradle(.kts) in the source ZIP."
             exit 1
           fi
 
@@ -58,6 +60,21 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Android project found at: $PROJECT_DIR"
           test -f "$PROJECT_DIR/app/build.gradle.kts" || test -f "$PROJECT_DIR/app/build.gradle"
+
+      - name: Read app version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
+          if [ ! -f "$APP_GRADLE" ]; then APP_GRADLE="$PROJECT_DIR/app/build.gradle"; fi
+          VERSION_NAME="$(sed -nE 's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$APP_GRADLE" | head -n 1)"
+          if [ -z "$VERSION_NAME" ]; then
+            echo "ERROR: Could not read versionName from app/build.gradle(.kts)."
+            exit 1
+          fi
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "Release version: $VERSION_NAME"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -70,8 +87,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      # Avoid android-actions/setup-android: its default setup tries to install
-      # the obsolete SDK package named "tools".
+      # Install only supported SDK packages; avoid the obsolete "tools" package.
       - name: Install required Android SDK packages
         shell: bash
         run: |
@@ -80,49 +96,5 @@ jobs:
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager was not found under $ANDROID_HOME/cmdline-tools."
             exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-
-      - name: Restore release keystore
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "Missing ANDROID_KEYSTORE_BASE64 secret"; exit 1; }
-          mkdir -p "$PROJECT_DIR/app"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$PROJECT_DIR/app/release-keystore.jks"
-          test -s "$PROJECT_DIR/app/release-keystore.jks"
-
-      - name: Build signed release APK
-        env:
-          RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$RELEASE_STORE_PASSWORD" || { echo "Missing ANDROID_KEYSTORE_PASSWORD secret"; exit 1; }
-          test -n "$RELEASE_KEY_ALIAS" || { echo "Missing ANDROID_KEY_ALIAS secret"; exit 1; }
-          test -n "$RELEASE_KEY_PASSWORD" || { echo "Missing ANDROID_KEY_PASSWORD secret"; exit 1; }
-          cd "$PROJECT_DIR"
-          export RELEASE_STORE_FILE="release-keystore.jks"
-          gradle --no-daemon --stacktrace assembleRelease
-
-      - name: Upload signed APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: RD-Collage-Maker-release
-          path: '**/app/build/outputs/apk/release/app-release.apk'
-          if-no-files-found: error
-
-      - name: Remove temporary keystore
-        if: always()
-        shell: bash
-        run: |
-          if [ -n "${PROJECT_DIR:-}" ]; then
-            rm -f "$PROJECT_DIR/app/release-keystore.jks"
           fi
 
