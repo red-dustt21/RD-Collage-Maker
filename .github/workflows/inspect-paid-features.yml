@@ -1,0 +1,90 @@
+name: Inspect InCollage paid-feature entry points
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - ".github/workflows/inspect-paid-features.yml"
+  workflow_dispatch:
+    inputs:
+      package_path:
+        description: "Repository path to the original .apks package"
+        required: true
+        default: "InCollage - Collage Maker.apks"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          curl -fsSL https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.10.0.jar -o tools/apktool.jar
+
+      - name: Decode original package
+        shell: bash
+        env:
+          PACKAGE_PATH: ${{ inputs.package_path || 'InCollage - Collage Maker.apks' }}
+        run: |
+          set -euo pipefail
+          test -f "$PACKAGE_PATH"
+          mkdir -p work/apks work/decoded work/report
+          unzip -q "$PACKAGE_PATH" -d work/apks
+          test -f work/apks/base.apk
+          java -jar tools/apktool.jar d -f work/apks/base.apk -o work/decoded/base >/dev/null
+          find work/apks -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort > work/report/apk-splits.txt
+
+      - name: Collect app-owned paid and promotion references
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "# InCollage paid-feature and promotion references"
+            echo
+            echo "This report identifies UI entry points only. It does not change purchase verification or unlock paid content."
+            echo
+            echo "## Relevant smali and resource references"
+            grep -RniE 'premium|subscription|purchase|billing|pro.version|remove.ads|ad.free|unlock|paid|vip|member' \
+              work/decoded/base/smali* work/decoded/base/res/values* work/decoded/base/res/layout* work/decoded/base/res/menu* 2>/dev/null \
+              | head -n 1200 || true
+            echo
+            echo "## Manifest permissions and app components"
+            grep -nE 'uses-permission|<activity|<service|<receiver|<provider|com.google.android.gms.ads|InMobiAdActivity' \
+              work/decoded/base/AndroidManifest.xml || true
+          } > work/report/PAID-FEATURE-REFERENCES.md
+
+          cp work/decoded/base/AndroidManifest.xml work/report/AndroidManifest.xml
+          mkdir -p work/report/source-fragments
+          find work/decoded/base -maxdepth 1 -type d -name 'smali*' -print0 | while IFS= read -r -d '' root; do
+            find "$root" -path '*/com/camerasideas/collagemaker*' -type f -print0
+          done | tar --null -czf work/report/app-owned-smali.tar.gz -T -
+
+          for dir in layout layout-land menu values values-en values-in xml; do
+            if [ -d "work/decoded/base/res/$dir" ]; then
+              cp -a "work/decoded/base/res/$dir" work/report/source-fragments/
+            fi
+          done
+
+          (cd work/report && zip -qr ../incollage-paid-feature-source.zip PAID-FEATURE-REFERENCES.md AndroidManifest.xml app-owned-smali.tar.gz source-fragments)
+
+      - name: Upload targeted inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: incollage-paid-feature-source
+          path: work/incollage-paid-feature-source.zip
+          if-no-files-found: error
+          retention-days: 14
