@@ -1,0 +1,100 @@
+name: Inspect InCollage APK package
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_path:
+        description: "Repository path to the uploaded .apks file"
+        required: true
+        default: "InCollage - Collage Maker.apks"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Validate and extract APKS
+        shell: bash
+        env:
+          PACKAGE_PATH: ${{ inputs.package_path }}
+        run: |
+          set -euo pipefail
+          test -f "$PACKAGE_PATH" || { echo "::error::APKS file not found: $PACKAGE_PATH"; exit 1; }
+          mkdir -p work/apks work/reports
+          unzip -q "$PACKAGE_PATH" -d work/apks
+          find work/apks -maxdepth 2 -type f -name '*.apk' -print | sort | tee work/reports/apk-list.txt
+          test -f work/apks/base.apk || { echo "::error::base.apk was not found inside the APKS archive"; exit 1; }
+
+      - name: Install APK analysis tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          curl -fsSL https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool -o tools/apktool
+          curl -fsSL https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.10.0.jar -o tools/apktool.jar
+          chmod +x tools/apktool
+          curl -fsSL https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip -o tools/jadx.zip
+          mkdir -p tools/jadx
+          unzip -q tools/jadx.zip -d tools/jadx
+          echo "$GITHUB_WORKSPACE/tools" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/tools/jadx/bin" >> "$GITHUB_PATH"
+
+      - name: Decode manifests and resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          for apk in work/apks/*.apk; do
+            name="$(basename "$apk" .apk)"
+            java -jar tools/apktool.jar d -f "$apk" -o "work/decoded-$name" >/dev/null
+            if [ -f "work/decoded-$name/AndroidManifest.xml" ]; then
+              cp "work/decoded-$name/AndroidManifest.xml" "work/reports/$name-manifest.xml"
+            fi
+          done
+
+      - name: Decompile base DEX for inspection
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/jadx/bin/jadx --no-res --show-bad-code -d work/jadx work/apks/base.apk
+          grep -RniE 'admob|ads\\.|billing|subscription|premium|pro version|purchase|in.?app' work/jadx 2>/dev/null \
+            | head -n 300 > work/reports/feature-references.txt || true
+          grep -RniE 'uses-permission|INTERNET|ACCESS_NETWORK_STATE' work/reports/*-manifest.xml \
+            > work/reports/network-permissions.txt || true
+          find work/decoded-base -maxdepth 3 -type f | sort > work/reports/decoded-files.txt
+
+      - name: Create inspection summary
+        shell: bash
+        run: |
+          {
+            echo "# InCollage package inspection"
+            echo
+            echo "This is an inspection-only run. It does not modify, unlock, or rebuild the app."
+            echo
+            echo "## APK splits"
+            cat work/reports/apk-list.txt
+            echo
+            echo "## Network permissions"
+            cat work/reports/network-permissions.txt || true
+            echo
+            echo "## Ad / billing / premium references"
+            cat work/reports/feature-references.txt || true
+          } > work/reports/INSPECTION.md
+
+      - name: Upload inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: incollage-inspection-report
+          path: work/reports/
+          if-no-files-found: error
+          retention-days: 14
