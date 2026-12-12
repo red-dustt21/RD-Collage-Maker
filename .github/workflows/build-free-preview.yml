@@ -1,0 +1,137 @@
+name: Build RD Collage Maker - Free UI Preview
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-free-preview.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android build tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -L --fail -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+          printf '#!/usr/bin/env sh\nexec java -jar "%s/apktool.jar" "$@"\n' "$PWD" > apktool
+          chmod +x apktool
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      - name: Decode and apply safe UI cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/original work/decoded work/output
+          test -f "InCollage - Collage Maker.apks"
+          unzip -q "InCollage - Collage Maker.apks" -d work/original
+          test -f work/original/base.apk
+          ./apktool d -f -s work/original/base.apk -o work/decoded/base
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          layout = Path("work/decoded/base/res/layout/activity_main.xml")
+          if not layout.exists():
+              raise SystemExit("activity_main.xml was not found after decoding")
+          text = layout.read_text(encoding="utf-8")
+
+          # Keep the view in the hierarchy so existing app code can still find it,
+          # but hide the paid-store shortcut and subscription banner.
+          text, shop_count = re.subn(
+              r'(<[^>]+\bandroid:id="@id/btn_top_shop"[^>]*?)(?=\s*/?>)',
+              lambda m: m.group(1) if 'android:visibility=' in m.group(1)
+              else m.group(1) + ' android:visibility="gone"',
+              text,
+              count=1
+          )
+          text, banner_count = re.subn(
+              r'(<[^>]+\bandroid:id="@id/subscription_floating_banner"[^>]*?)(?=\s*/?>)',
+              lambda m: re.sub(r'android:visibility="[^"]+"', 'android:visibility="gone"', m.group(1))
+              if 'android:visibility=' in m.group(1)
+              else m.group(1) + ' android:visibility="gone"',
+              text,
+              count=1
+          )
+          if shop_count != 1:
+              raise SystemExit(f"Expected one btn_top_shop view, found {shop_count}")
+          if banner_count != 1:
+              raise SystemExit(f"Expected one subscription banner view, found {banner_count}")
+          layout.write_text(text, encoding="utf-8")
+
+          Path("work/output/PATCH-NOTES.txt").write_text(
+              "RD Collage Maker - Free UI Preview\n"
+              "Changes: hid the home-screen store shortcut and subscription floating banner.\n"
+              "No premium content was unlocked. Purchase verification and billing code were not modified.\n"
+              "This is an initial UI-cleanup preview, not yet a complete removal of every paid catalogue item.\n",
+              encoding="utf-8"
+          )
+          PY
+
+      - name: Rebuild base APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./apktool b work/decoded/base -o work/output/base-unsigned.apk
+
+      - name: Align, sign all APK splits, and assemble APKS
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "build-tools;35.0.0" "platforms;android-35" >/dev/null
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          keytool -genkeypair -v -keystore work/output/preview-key.jks \
+            -storepass android -keypass android -alias preview \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=RD Collage Maker Preview, OU=Test, O=Red Dust, L=NA, S=NA, C=ID"
+
+          for apk in work/original/*.apk; do
+            name="$(basename "$apk")"
+            if [ "$name" = "base.apk" ]; then
+              input="work/output/base-unsigned.apk"
+            else
+              input="$apk"
+            fi
+            "$BT/zipalign" -f -p 4 "$input" "work/output/aligned-$name"
+            "$BT/apksigner" sign --ks work/output/preview-key.jks \
+              --ks-key-alias preview --ks-pass pass:android --key-pass pass:android \
+              --out "work/output/$name" "work/output/aligned-$name"
+            "$BT/apksigner" verify --verbose "work/output/$name"
+          done
+
+          mkdir -p work/output/package
+          cp work/output/base.apk work/output/package/
+          for split in work/original/split_*.apk; do
+            [ -f "$split" ] || continue
+            cp "work/output/$(basename "$split")" work/output/package/
+          done
+          (cd work/output/package && zip -q -9 ../RD-Collage-Maker-Free-UI-Preview.apks ./*.apk)
+          unzip -l work/output/RD-Collage-Maker-Free-UI-Preview.apks
+          echo "Build complete. Install the .apks file with SAI or another split-APK installer."
+
+      - name: Upload test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: RD-Collage-Maker-Free-UI-Preview
+          path: |
+            work/output/RD-Collage-Maker-Free-UI-Preview.apks
+            work/output/PATCH-NOTES.txt
+          if-no-files-found: error
+          retention-days: 14
