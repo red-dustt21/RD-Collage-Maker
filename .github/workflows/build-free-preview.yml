@@ -94,47 +94,56 @@ jobs:
           set -euo pipefail
           ./apktool b work/decoded/base -o work/output/base-unsigned.apk
 
-      - name: Align, sign all APK splits, and assemble APKS
+      - name: Merge splits into one universal APK and sign
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager "build-tools;35.0.0" "platforms;android-35" >/dev/null
           BT="$ANDROID_HOME/build-tools/35.0.0"
+
+          # APKEditor merges base.apk and its configuration splits into one standalone APK.
+          curl -L --fail --retry 3 \
+            -o APKEditor.jar \
+            https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+
+          mkdir -p work/output/merge-input
+          cp work/output/base-unsigned.apk work/output/merge-input/base.apk
+          for split in work/original/split_*.apk; do
+            [ -f "$split" ] || continue
+            cp "$split" work/output/merge-input/
+          done
+
+          java -Xmx4g -jar APKEditor.jar m \
+            -i work/output/merge-input \
+            -o work/output/RD-Collage-Maker-Free-UI-Preview-unsigned.apk
+
+          test -s work/output/RD-Collage-Maker-Free-UI-Preview-unsigned.apk
+
           keytool -genkeypair -v -keystore work/output/preview-key.jks \
             -storepass android -keypass android -alias preview \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=RD Collage Maker Preview, OU=Test, O=Red Dust, L=NA, S=NA, C=ID"
 
-          for apk in work/original/*.apk; do
-            name="$(basename "$apk")"
-            if [ "$name" = "base.apk" ]; then
-              input="work/output/base-unsigned.apk"
-            else
-              input="$apk"
-            fi
-            "$BT/zipalign" -f -p 4 "$input" "work/output/aligned-$name"
-            "$BT/apksigner" sign --ks work/output/preview-key.jks \
-              --ks-key-alias preview --ks-pass pass:android --key-pass pass:android \
-              --out "work/output/$name" "work/output/aligned-$name"
-            "$BT/apksigner" verify --verbose "work/output/$name"
-          done
+          "$BT/zipalign" -f -p 4 \
+            work/output/RD-Collage-Maker-Free-UI-Preview-unsigned.apk \
+            work/output/RD-Collage-Maker-Free-UI-Preview-aligned.apk
 
-          mkdir -p work/output/package
-          cp work/output/base.apk work/output/package/
-          for split in work/original/split_*.apk; do
-            [ -f "$split" ] || continue
-            cp "work/output/$(basename "$split")" work/output/package/
-          done
-          (cd work/output/package && zip -q -9 ../RD-Collage-Maker-Free-UI-Preview.apks ./*.apk)
-          unzip -l work/output/RD-Collage-Maker-Free-UI-Preview.apks
-          echo "Build complete. Install the .apks file with SAI or another split-APK installer."
+          "$BT/apksigner" sign --ks work/output/preview-key.jks \
+            --ks-key-alias preview --ks-pass pass:android --key-pass pass:android \
+            --out work/output/RD-Collage-Maker-Free-UI-Preview.apk \
+            work/output/RD-Collage-Maker-Free-UI-Preview-aligned.apk
+
+          "$BT/apksigner" verify --verbose \
+            work/output/RD-Collage-Maker-Free-UI-Preview.apk
+
+          echo "Build complete. Install the single .apk file directly on Android."
 
       - name: Upload test package
         uses: actions/upload-artifact@v4
         with:
-          name: RD-Collage-Maker-Free-UI-Preview
+          name: RD-Collage-Maker-Universal-APK
           path: |
-            work/output/RD-Collage-Maker-Free-UI-Preview.apks
+            work/output/RD-Collage-Maker-Free-UI-Preview.apk
             work/output/PATCH-NOTES.txt
           if-no-files-found: error
           retention-days: 14
