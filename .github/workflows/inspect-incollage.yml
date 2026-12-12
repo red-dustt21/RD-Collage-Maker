@@ -66,7 +66,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tools/jadx/bin/jadx --no-res --show-bad-code -d work/jadx work/apks/base.apk
+          set +e
+          tools/jadx/bin/jadx --no-res --show-bad-code -d work/jadx work/apks/base.apk \
+            > work/reports/jadx.log 2>&1
+          JADX_STATUS=$?
+          set -e
+          echo "$JADX_STATUS" > work/reports/jadx-exit-code.txt
+          if [ "$JADX_STATUS" -ne 0 ]; then
+            echo "JADX reported decode errors (exit $JADX_STATUS); retaining partial decompilation for inspection."
+          fi
+          test -d work/jadx || { echo "::error::JADX did not create its output directory"; exit 1; }
           grep -RniE 'admob|ads\\.|billing|subscription|premium|pro version|purchase|in.?app' work/jadx 2>/dev/null \
             | head -n 300 > work/reports/feature-references.txt || true
           grep -RniE 'uses-permission|INTERNET|ACCESS_NETWORK_STATE' work/reports/*-manifest.xml \
